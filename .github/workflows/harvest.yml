@@ -11,9 +11,9 @@ name: harvest
 # Two things to know before relying on this:
 #
 #   * A development key deactivates every 24 hours, so a scheduled run using
-#     one works once and then fails daily. Register a personal key (Riot
-#     issues them for personal projects and research at the same rate limits)
-#     and store it as the RIOT_API_KEY secret.
+#     one works once and then stops at the preflight job every week. Register a
+#     personal key (Riot issues them for personal projects and research at the
+#     same rate limits) and store it as the RIOT_API_KEY secret.
 #   * GitHub disables scheduled workflows on a repository with no activity for
 #     60 days. This one commits on most runs, which keeps itself alive, but a
 #     long quiet period will still need a manual re-enable.
@@ -47,7 +47,38 @@ env:
   DEFAULT_MIN_GAIN: "0.002"
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # One request, before three machines start on an hour of work. Only a
+      # missing or rejected key stops the run: the harvest has its own retries
+      # for a slow or busy API.
+      - name: Ask Riot whether it accepts the key
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+          PROBE_URL: https://euw1.api.riotgames.com/lol/platform/v3/champion-rotations
+        run: |
+          stop() {
+            fix="Register a personal key at https://developer.riotgames.com and save it as the RIOT_API_KEY secret. A development key only works for 24 hours."
+            echo "::error title=Nothing harvested::$1 $fix"
+            printf '### Nothing harvested\n\n%s\n\n%s\n' "$1" "$fix" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+
+          [ -n "$RIOT_API_KEY" ] || stop "The RIOT_API_KEY secret is not set."
+          # The header goes in through stdin, which keeps the key off the
+          # command line.
+          status="$(printf 'X-Riot-Token: %s' "$RIOT_API_KEY" |
+            curl -sS --max-time 20 --retry 3 -o /dev/null -w '%{http_code}' -H @- "$PROBE_URL")" || true
+          case "$status" in
+            200) echo "Riot accepts the key." ;;
+            401 | 403) stop "Riot rejected the API key (HTTP $status)." ;;
+            *) echo "::warning::Could not check the key (HTTP $status), harvesting anyway." ;;
+          esac
+
   harvest:
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -59,9 +90,9 @@ jobs:
         region: [euw1, na1, kr]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -70,14 +101,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e .
-
-      - name: Check the key before spending an hour on it
-        # Non-fatal, but it puts the real reason at the top of the log instead
-        # of forty minutes of 401s further down.
-        continue-on-error: true
-        env:
-          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-        run: rift-oracle doctor --platform ${{ matrix.region }}
 
       - name: Harvest ${{ matrix.region }}
         env:
@@ -94,7 +117,7 @@ jobs:
             --count "$COUNT" --queue 420 \
             --features-out "shards/${STAMP}-${{ matrix.region }}.npz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: shard-${{ matrix.region }}
           path: shards/*.npz
@@ -102,16 +125,16 @@ jobs:
           retention-days: 7
 
   retrain:
-    needs: harvest
+    needs: [preflight, harvest]
     # Run even if a region failed: two good shards are still worth folding in.
-    if: always()
+    if: always() && needs.preflight.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -121,7 +144,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e .
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: incoming
           pattern: shard-*
