@@ -1,8 +1,10 @@
 """End-to-end: the commands that need no API key, and the report renderers."""
 
+import io
 import json
 import os
 import re
+import sys
 
 import pytest
 
@@ -52,6 +54,15 @@ def test_demo_full_report_renders(capsys):
     assert "rift_oracle" in out
     assert "how to move the number" in out
     assert "final accounting" in out
+
+
+def test_full_report_survives_a_legacy_code_page(monkeypatch):
+    """Redirected output on Windows starts out as cp1252, which has no braille."""
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    assert main(["demo", "--seed", "8"]) == 0
+    sys.stdout.flush()
+    assert re.search("[\u2801-\u28ff]", raw.getvalue().decode("utf-8"))
 
 
 def test_demo_from_the_red_side_inverts_the_odds(capsys):
@@ -107,7 +118,7 @@ def test_terminal_report_renders_without_swings(model):
 
     game = simulate_game(seed=21)
     track = build_track(game.states, model, winner=game.winner)
-    console = Console(file=open(os.devnull, "w"), width=100)
+    console = Console(file=open(os.devnull, "w", encoding="utf-8"), width=100)
     render_report(track, [], game.summary(), console, BLUE, advice=None)
 
 
@@ -190,5 +201,5 @@ def test_draft_projection_reflects_which_composition_scales(model, capsys):
     mirror = odds_at(5, late, late), odds_at(40, late, late)
     assert abs(mirror[0] - mirror[1]) < 0.02
 
-    console = Console(width=90, file=open(os.devnull, "w"))
+    console = Console(width=90, file=open(os.devnull, "w", encoding="utf-8"))
     _print_draft_projection(console, model, game, late, early, 0.0, BLUE)

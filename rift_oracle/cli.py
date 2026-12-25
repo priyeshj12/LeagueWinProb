@@ -1470,7 +1470,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _use_utf8(stream) -> None:
+    """Let redirected output carry the charts.
+
+    A Windows console takes Unicode, but a pipe or a file gets the legacy code
+    page, which has no braille characters: ``rift-oracle demo > report.txt``
+    died on a UnicodeEncodeError partway down the page.
+    """
+    encoding = (getattr(stream, "encoding", None) or "").lower()
+    if hasattr(stream, "reconfigure") and not encoding.startswith("utf"):
+        stream.reconfigure(encoding="utf-8")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _use_utf8(sys.stdout)
     parser = build_parser()
     args = parser.parse_args(argv)
 
