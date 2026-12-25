@@ -3,6 +3,9 @@ name: build rift_oracle.exe
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    # Prove that the binaries still build before a tag depends on it.
+    paths: ["packaging/**", ".github/workflows/build-exe.yml"]
   workflow_dispatch:
     inputs:
       retrain:
@@ -10,8 +13,55 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # Runs next to the builds instead of inside each of them. A failure still
+  # blocks the release. Pull requests already have this run of their own.
+  tests:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/test.yml
+
+  # Once, so that all three binaries carry the same model.
+  retrain:
+    if: inputs.retrain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+
+      - name: Install
+        run: uv pip install -e ".[test]"
+
+      - name: Retrain the bundled model
+        run: python -m rift_oracle train --games 6000 --out rift_oracle/data/baseline_model.json
+
+      - name: Test against the new model
+        run: python -m pytest -n auto
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: baseline-model
+          path: rift_oracle/data/baseline_model.json
+          if-no-files-found: error
+          retention-days: 7
+
   build:
+    needs: retrain
+    # A skipped retrain is the normal case, only a failed one stops the build.
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,24 +73,25 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-          cache: pip
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
 
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+        run: uv pip install --system -e ".[build]"
 
-      - name: Retrain the bundled model
-        if: inputs.retrain
-        run: python -m rift_oracle train --games 6000 --out rift_oracle/data/baseline_model.json
-
-      - name: Test
-        run: python -m pytest -q
+      - name: Use the retrained model
+        if: needs.retrain.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: baseline-model
+          path: rift_oracle/data
 
       - name: Build
         run: python -m PyInstaller --noconfirm --clean packaging/rift_oracle.spec
@@ -49,27 +100,38 @@ jobs:
         shell: bash
         run: |
           "${{ matrix.binary }}" --version
-          "${{ matrix.binary }}" demo --seed 1 --compact
+          "${{ matrix.binary }}" demo --seed 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.binary }}
           if-no-files-found: error
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, build]
+    # Spelled out because the skipped retrain job would otherwise skip this one.
+    if: >-
+      ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
+      && needs.tests.result == 'success' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: rift_oracle-*
+
+      - name: Give each binary its own name
+        # Files on a release are told apart by name only, and the Linux and
+        # macOS builds are both called rift_oracle.
+        run: |
+          mv artifacts/rift_oracle-linux/rift_oracle artifacts/rift_oracle-linux/rift_oracle-linux
+          mv artifacts/rift_oracle-macos/rift_oracle artifacts/rift_oracle-macos/rift_oracle-macos
 
       - name: Attach the binaries to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: artifacts/**/*
           generate_release_notes: true
